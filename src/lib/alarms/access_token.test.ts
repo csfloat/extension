@@ -1,11 +1,12 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {extractSteamID, getAccessToken} from './access_token';
 
-const {storage, getCookie} = vi.hoisted(() => {
+const {storage, getCookie, isFirefox} = vi.hoisted(() => {
     const getCookie = vi.fn();
     vi.stubGlobal('chrome', {storage: {local: {}}, cookies: {get: getCookie}});
-    return {storage: new Map<string, unknown>(), getCookie};
+    return {storage: new Map<string, unknown>(), getCookie, isFirefox: vi.fn()};
 });
+vi.mock('../utils/detect', () => ({isFirefox}));
 vi.mock('../storage/store', () => ({
     gStore: {
         getWithStorage: async (_: unknown, key: string) => storage.get(key),
@@ -40,7 +41,10 @@ function stubSteam(cookieValue?: string, steamDate = new Date((EXP - 3600) * 100
 }
 
 describe('getAccessToken', () => {
-    beforeEach(() => storage.clear());
+    beforeEach(() => {
+        storage.clear();
+        isFirefox.mockReturnValue(false);
+    });
     afterEach(() => vi.useRealTimers());
 
     it('reads the token from the steamLoginSecure cookie after loading steamcommunity.com', async () => {
@@ -75,6 +79,37 @@ describe('getAccessToken', () => {
         vi.useFakeTimers({toFake: ['Date']});
         vi.setSystemTime((EXP + 24 * 3600) * 1000);
         stubSteam(cookieFor(token));
+        await expect(getAccessToken()).resolves.toMatchObject({token});
+    });
+
+    it('only reuses a cached token while it has more than 5 minutes left', async () => {
+        vi.useFakeTimers({toFake: ['Date']});
+        // Local clock is a day ahead of Steam's, the token has 10 minutes left
+        vi.setSystemTime((EXP - 600 + 24 * 3600) * 1000);
+        const calls = stubSteam(cookieFor(token), new Date((EXP - 600) * 1000));
+        await getAccessToken();
+
+        vi.setSystemTime(Date.now() + 60 * 1000);
+        await expect(getAccessToken()).resolves.toMatchObject({token});
+        expect(calls).toHaveLength(2);
+
+        vi.setSystemTime(Date.now() + 5 * 60 * 1000);
+        await getAccessToken();
+        expect(calls).toHaveLength(4);
+    });
+
+    it('retries with firstPartyDomain when Firefox first-party isolation rejects the lookup', async () => {
+        isFirefox.mockReturnValue(true);
+        stubSteam(cookieFor(token));
+        const isolated = getCookie.getMockImplementation()!;
+        getCookie.mockImplementation(async (details: {firstPartyDomain?: string}) => {
+            if (details.firstPartyDomain !== 'steamcommunity.com') {
+                throw new Error(
+                    "First-Party Isolation is enabled, but the required 'firstPartyDomain' attribute was not set."
+                );
+            }
+            return isolated(details);
+        });
         await expect(getAccessToken()).resolves.toMatchObject({token});
     });
 

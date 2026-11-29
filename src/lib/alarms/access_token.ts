@@ -1,17 +1,24 @@
 import {gStore} from '../storage/store';
 import {StorageKey} from '../storage/keys';
+import {isFirefox} from '../utils/detect';
 
 export interface AccessToken {
     token: string;
     steam_id?: string | null;
     updated_at: number;
+    // JWT expiry on the local clock
+    expires_at?: number;
 }
 
 export async function getAccessToken(expectedSteamID?: string): Promise<AccessToken> {
     // Do we have a fresh local copy?
     const tokenData = await gStore.getWithStorage<AccessToken>(chrome.storage.local, StorageKey.ACCESS_TOKEN);
-    if (tokenData?.token && tokenData.updated_at > Date.now() - 30 * 60 * 1000) {
-        // Token refreshed within the last 30 min, we can re-use
+    if (
+        tokenData?.token &&
+        tokenData.updated_at > Date.now() - 30 * 60 * 1000 &&
+        (tokenData.expires_at ?? 0) > Date.now() + 5 * 60 * 1000
+    ) {
+        // Token refreshed within the last 30 min and isn't about to expire, we can re-use
         if (!expectedSteamID || expectedSteamID === tokenData?.steam_id) {
             return tokenData;
         }
@@ -26,7 +33,17 @@ export async function getAccessToken(expectedSteamID?: string): Promise<AccessTo
         },
     });
 
-    const cookie = await chrome.cookies.get({url: 'https://steamcommunity.com', name: 'steamLoginSecure'});
+    const cookieDetails = {url: 'https://steamcommunity.com', name: 'steamLoginSecure'};
+    const cookie = await chrome.cookies.get(cookieDetails).catch((e) => {
+        if (!isFirefox()) {
+            throw e;
+        }
+        // Firefox requires `firstPartyDomain` when first-party isolation is enabled
+        return chrome.cookies.get({
+            ...cookieDetails,
+            firstPartyDomain: 'steamcommunity.com',
+        } as chrome.cookies.CookieDetails);
+    });
     // Structured as `<steamid64>||<jwt>`
     const token = decodeURIComponent(cookie?.value ?? '').split('||')[1];
     if (!token) {
@@ -47,13 +64,20 @@ export async function getAccessToken(expectedSteamID?: string): Promise<AccessTo
         throw new Error('user is not logged into the expected steam account');
     }
 
+    const data: AccessToken = {
+        token,
+        steam_id: steamID,
+        updated_at: Date.now(),
+        expires_at: Date.now() + exp * 1000 - steamNow,
+    };
+
     try {
-        await saveAccessToken(token, steamID);
+        await saveAccessToken(data);
     } catch (e) {
         console.error('failed ot save access token to storage', e);
     }
 
-    return {token, steam_id: steamID, updated_at: Date.now()};
+    return data;
 }
 
 function decodeJWTPayload(token: string): {sub?: unknown; exp?: unknown} | null {
@@ -70,13 +94,9 @@ export function extractSteamID(token: string): string | null {
     return typeof sub === 'string' && /^\d+$/.test(sub) ? sub : null;
 }
 
-export function saveAccessToken(token: string, steamID: string | null): Promise<void> {
+export function saveAccessToken(data: AccessToken): Promise<void> {
     // Explicitly use local storage to prevent issues with sync storage quota or connectivity issues
-    return gStore.setWithStorage(chrome.storage.local, StorageKey.ACCESS_TOKEN, {
-        token,
-        steam_id: steamID,
-        updated_at: Date.now(),
-    } as AccessToken);
+    return gStore.setWithStorage(chrome.storage.local, StorageKey.ACCESS_TOKEN, data);
 }
 
 export function clearAccessTokenFromStorage(): Promise<void> {
